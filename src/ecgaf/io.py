@@ -13,20 +13,41 @@ from scipy.io import loadmat
 from ecgaf import FS
 
 
-def _gain(hea_path: Path) -> float:
-    """ADC gain (units per mV) from the .hea header; the 2017 data uses 1000."""
-    for line in hea_path.read_text().splitlines()[1:2]:
-        m = re.search(r"([\d.]+)/mV", line)
-        if m:
-            return float(m.group(1))
-    return 1000.0
+def _header(hea_path: Path) -> tuple[float, float]:
+    """Return (sampling rate Hz, ADC gain units/mV) from a PhysioNet .hea file."""
+    lines = [line for line in hea_path.read_text().splitlines() if line.strip()]
+    if not lines:
+        raise ValueError(f"Empty PhysioNet header: {hea_path}")
+
+    parts = lines[0].split()
+    if len(parts) < 4:
+        raise ValueError(f"Malformed PhysioNet header: {hea_path}")
+
+    try:
+        fs = float(parts[2])
+    except ValueError as error:
+        raise ValueError(f"Invalid sampling rate in {hea_path}") from error
+    if fs <= 0:
+        raise ValueError(f"Sampling rate must be positive in {hea_path}")
+
+    gain = 1000.0
+    if len(lines) > 1:
+        match = re.search(r"([\d.]+)/mV", lines[1])
+        if match:
+            gain = float(match.group(1))
+
+    return fs, gain
 
 
 def load_record(prefix: Path):
-    """Load <prefix>.mat -> (signal in mV, sampling rate)."""
+    """Load <prefix>.mat -> (signal in mV, sampling rate from the header)."""
     prefix = Path(prefix)
+    fs, gain = _header(prefix.with_suffix(".hea"))
     val = loadmat(str(prefix.with_suffix(".mat")))["val"].astype(float).ravel()
-    return val / _gain(prefix.with_suffix(".hea")), FS
+    if val.size == 0:
+        raise ValueError(f"Empty signal in {prefix.with_suffix('.mat')}")
+    fs_value = int(fs) if fs.is_integer() else fs
+    return val / gain, fs_value
 
 
 def load_dataset(data_dir, max_records: int | None = None, include_noisy: bool = False):
@@ -39,9 +60,20 @@ def load_dataset(data_dir, max_records: int | None = None, include_noisy: bool =
         for name, label in csv.reader(fh):
             if label == "~" and not include_noisy:
                 continue
-            sig, _ = load_record(data_dir / name)
+            sig, fs = load_record(data_dir / name)
+            if fs != FS:
+                raise ValueError(
+                    f"{name} has {fs} Hz; this pipeline expects {FS} Hz. "
+                    "Resample the record before training."
+                )
             signals.append(sig)
             labels.append(label)
             if max_records and len(signals) >= max_records:
                 break
+
+    if not signals:
+        raise ValueError(
+            f"No usable records found in {data_dir}. "
+            "Check REFERENCE csv and the .mat/.hea files."
+        )
     return signals, labels
