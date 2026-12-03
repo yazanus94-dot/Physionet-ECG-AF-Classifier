@@ -1,5 +1,5 @@
-import pytest
 import numpy as np
+import pytest
 from scipy.io import savemat
 
 from ecgaf.io import load_dataset
